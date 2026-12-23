@@ -159,13 +159,13 @@ class ModelConfig(BaseModel):
         """
         Whether the current model accepts explicit non-default temperature values.
 
-        Azure GPT-5 chat deployments reject custom temperatures and only accept the
-        service default, so we omit the parameter entirely for that family. This
+        Azure GPT-5/GPT-6 and o-series reasoning deployments reject custom temperatures and only accept the
+        service default, so we omit the parameter entirely for those families. This
         keys off ``effective_model`` (the provider actually used after
         credential-aware fallback), not the configured one, to avoid sending a
-        custom temperature to a GPT-5 deployment reached via fallback.
+        custom temperature to such a deployment reached via fallback.
         """
-        return not self.effective_model.lower().startswith("gpt-5")
+        return not self.effective_model.lower().startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
 
     @property
     def azure_endpoint(self) -> str:
