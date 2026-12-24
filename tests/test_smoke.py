@@ -82,7 +82,7 @@ def test_model_option_compatibility():
     options = get_default_agent_options()
     model_cfg = get_model_config()
 
-    if model_cfg.effective_model.lower().startswith("gpt-5"):
+    if model_cfg.effective_model.lower().startswith(("gpt-5", "gpt-6", "o1", "o3", "o4")):
         assert "temperature" not in options
     else:
         assert options["temperature"] == model_cfg.temperature
