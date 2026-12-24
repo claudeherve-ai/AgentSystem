@@ -75,6 +75,42 @@ def test_orchestrator_registration():
     print(f"✅ Orchestrator OK ({status['agent_count']} agents registered)")
 
 
+def test_astra_tool_requests_use_responses(monkeypatch):
+    import json
+    import httpx
+    from agents.orchestrator import Orchestrator
+
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com")
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "gpt-6.3-astra")
+    requests = []
+
+    async def send(self, request, **kwargs):
+        requests.append(request)
+        return httpx.Response(200, request=request, json={
+            "id": "resp_test", "model": "gpt-6.3-astra", "created_at": 1,
+            "object": "response", "status": "completed",
+            "output": [{"id": "msg_test", "type": "message", "role": "assistant",
+                        "status": "completed", "content": [
+                            {"type": "output_text", "text": "Hello", "annotations": []}
+                        ]}],
+        })
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    orchestrator = Orchestrator()
+    monkeypatch.setattr(orchestrator, "_routing_enabled", lambda: True)
+    orchestrator.register_agent("TestAgent", "Say hello.", model_profile="balanced")
+    coordinator = orchestrator._get_or_create_coordinator()
+    for agent in (coordinator, orchestrator.get_agent("TestAgent")):
+        assert asyncio.run(agent.run("hi")).text == "Hello"
+        request = requests.pop()
+        assert request.url.path == "/openai/v1/responses"
+        body = json.loads(request.content)
+        assert body["model"] == "gpt-6.3-astra"
+        assert body["tools"] and body["store"] is False
+        assert "temperature" not in body
+
+
 def test_model_option_compatibility():
     from agents.orchestrator import get_default_agent_options
     from config import get_model_config

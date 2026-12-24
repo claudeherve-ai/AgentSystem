@@ -25,7 +25,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
-from agent_framework.openai import OpenAIChatCompletionClient
+from agent_framework.openai import OpenAIChatClient, OpenAIChatCompletionClient
 
 from config import (
     MissingModelCredentialsError,
@@ -44,7 +44,22 @@ from routing.profiles import (
 # Returns True when a *buildable* provider has usable credentials right now.
 ProviderAvailability = Callable[[str], bool]
 # Builds the underlying client; injectable so tests never need real creds.
-ClientFactory = Callable[..., OpenAIChatCompletionClient]
+ModelClient = OpenAIChatClient | OpenAIChatCompletionClient
+ClientFactory = Callable[..., ModelClient]
+
+
+def build_azure_client(
+    config: ModelConfig, model: str, factory: Optional[ClientFactory] = None,
+) -> ModelClient:
+    auth = get_azure_openai_auth_kwargs(config)
+    # Astra needs Responses for function tools with reasoning. The SDK adds /openai/v1.
+    if model.lower() == "gpt-6.3-astra":
+        return (factory or OpenAIChatClient)(
+            model=model, azure_endpoint=config.azure_endpoint, **auth,
+        )
+    return (factory or OpenAIChatCompletionClient)(
+        model=model, azure_endpoint=config.azure_endpoint, api_version=config.azure_api_version, **auth,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,9 +126,9 @@ class ModelRouter:
         self._catalog = catalog
         self._model_config = model_config or get_model_config()
         self._availability = availability or _default_availability(self._model_config)
-        self._client_factory = client_factory or OpenAIChatCompletionClient
+        self._client_factory = client_factory
         self._lock = threading.Lock()
-        self._client_cache: dict[tuple[str, str], OpenAIChatCompletionClient] = {}
+        self._client_cache: dict[tuple[str, str], ModelClient] = {}
 
     @property
     def catalog(self) -> ModelCatalog:
@@ -180,22 +195,17 @@ class ModelRouter:
         # guarantees the endpoint string is never retained inside a cache key.
         return (provider, model)
 
-    def _make_client(self, provider: str, model: str) -> OpenAIChatCompletionClient:
+    def _make_client(self, provider: str, model: str) -> ModelClient:
         if provider == "azure_openai":
-            return self._client_factory(
-                model=model,
-                azure_endpoint=self._model_config.azure_endpoint,
-                api_version=self._model_config.azure_api_version,
-                **get_azure_openai_auth_kwargs(self._model_config),
-            )
-        return self._client_factory(
+            return build_azure_client(self._model_config, model, self._client_factory)
+        return (self._client_factory or OpenAIChatCompletionClient)(
             model=model,
             api_key=self._model_config.openai_api_key,
         )
 
     def build_client(
         self, profile_name: Optional[str] = None
-    ) -> OpenAIChatCompletionClient:
+    ) -> ModelClient:
         """Resolve ``profile_name`` then return a cached/built client for it."""
         resolved = self.resolve(profile_name)
         key = self._cache_key(resolved.provider, resolved.model)

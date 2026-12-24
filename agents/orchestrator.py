@@ -12,18 +12,18 @@ from pathlib import Path
 from typing import Any, Optional
 
 from agent_framework import Agent, AgentSession
-from agent_framework.openai import OpenAIChatCompletionClient
+from agent_framework.openai import OpenAIChatClient, OpenAIChatCompletionClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from config import (
     MissingModelCredentialsError,
     get_agent_configs,
-    get_azure_openai_auth_kwargs,
     get_model_config,
     get_models_config,
     get_system_config,
 )
+from routing.router import ModelClient, build_azure_client
 from tools.audit import log_action
 from telemetry import get_tracer
 from tools.code_interpreter import CODE_INTERPRETER_TOOLS
@@ -166,8 +166,8 @@ class AgentRegistration:
     require_critique: bool = False  # If True, orchestrator forces a critique pass before returning
 
 
-def create_model_client() -> OpenAIChatCompletionClient:
-    """Build the chat-completion client for whichever provider has usable creds.
+def create_model_client() -> ModelClient:
+    """Build the model client for whichever provider has usable creds.
 
     Honors the provider configured in ``agents.yaml`` when its credentials are
     present, but transparently falls back between ``azure_openai`` and ``openai``
@@ -204,12 +204,7 @@ def create_model_client() -> OpenAIChatCompletionClient:
         )
 
     if provider == "azure_openai":
-        return OpenAIChatCompletionClient(
-            model=model_name,
-            azure_endpoint=model_cfg.azure_endpoint,
-            api_version=model_cfg.azure_api_version,
-            **get_azure_openai_auth_kwargs(model_cfg),
-        )
+        return build_azure_client(model_cfg, model_name)
     return OpenAIChatCompletionClient(
         model=model_name, api_key=model_cfg.openai_api_key,
     )
@@ -231,13 +226,15 @@ def _is_trivial_chat(task: str) -> bool:
     return task_lower in trivial_patterns or len(task_lower) < 3
 
 
-def get_default_agent_options() -> dict[str, Any]:
+def get_default_agent_options(client: Optional[ModelClient] = None) -> dict[str, Any]:
     model_cfg = get_model_config()
     options: dict[str, Any] = {
         "max_tokens": model_cfg.max_tokens,
         "allow_multiple_tool_calls": True,  # Enable parallel tool calls for handoff
     }
-    if model_cfg.supports_custom_temperature:
+    if isinstance(client, OpenAIChatClient):
+        options["store"] = False
+    elif model_cfg.supports_custom_temperature:
         options["temperature"] = model_cfg.temperature
     return options
 
@@ -248,7 +245,7 @@ class Orchestrator:
     def __init__(self):
         self._system_config = get_system_config()
         self._agent_configs = get_agent_configs()
-        self._model_client: Optional[OpenAIChatCompletionClient] = None
+        self._model_client: Optional[ModelClient] = None
         self._registrations: dict[str, AgentRegistration] = {}
         self._agents: dict[str, Agent] = {}
         self._coordinator: Optional[Agent] = None
@@ -260,7 +257,7 @@ class Orchestrator:
         self.case_context: dict[str, Any] = {}
         self._artifact_dirs_initialized = False  # Track agents being created to break circular handoffs
 
-    def _get_model_client(self) -> OpenAIChatCompletionClient:
+    def _get_model_client(self) -> ModelClient:
         if self._model_client is None:
             self._model_client = create_model_client()
         return self._model_client
@@ -291,7 +288,7 @@ class Orchestrator:
 
     def _client_for_agent(
         self, name: str, registration: AgentRegistration
-    ) -> OpenAIChatCompletionClient:
+    ) -> ModelClient:
         """Build a specialist's client via the router, falling back to legacy.
 
         Any router/catalog failure (including missing credentials) falls through
@@ -410,13 +407,14 @@ class Orchestrator:
                         "Always synthesize their output into a coherent final response."
                     )
 
+                client = self._client_for_agent(name, registration)
                 self._agents[name] = Agent(
                     name=registration.name,
                     description=registration.description or f"Agent: {registration.name}",
-                    client=self._client_for_agent(name, registration),
+                    client=client,
                     instructions=instructions,
                     tools=tools,
-                    default_options=get_default_agent_options(),
+                    default_options=get_default_agent_options(client),
                 )
 
                 # Now resolve pending (circular) handoffs
@@ -537,13 +535,14 @@ class Orchestrator:
                     )
                 )
 
+            client = self._get_model_client()
             self._coordinator = Agent(
                 name="Orchestrator",
                 description="Coordinator that routes tasks and combines specialist results",
-                client=self._get_model_client(),
+                client=client,
                 instructions=self._build_orchestrator_instructions(),
                 tools=specialist_tools,
-                default_options=get_default_agent_options(),
+                default_options=get_default_agent_options(client),
             )
         return self._coordinator
 
